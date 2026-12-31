@@ -1,122 +1,218 @@
-import hmac
 import os
-import sqlite3
-import time
+import hmac
 import uuid
-from pathlib import Path
-from typing import Optional
-from fastapi import FastAPI, Header, HTTPException, Request
-from fastapi.responses import PlainTextResponse
+import logging
+from urllib.parse import quote
+from typing import Any
+
+import requests
+from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel
+from requests.auth import HTTPBasicAuth
 
-app = FastAPI(title="INTER FLACH INTER - CGNAT Agent Bridge", version="2.0.0")
-DB = Path(os.getenv("DATA_DIR", ".")) / "interflach_queue.sqlite3"
-API_KEY = os.getenv("API_KEY", "").strip()
-AGENT_KEY = os.getenv("AGENT_KEY", "").strip()
+logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
+log = logging.getLogger("inter-flach-inter")
+app = FastAPI(title="INTER FLACH INTER - MikroTik Bridge", version="1.1.0")
 
+API_KEY = os.environ.get("API_KEY", "").strip()
+ROUTER_HOST = os.environ.get("MIKROTIK_HOST", "").strip().rstrip("/")
+ROUTER_USER = os.environ.get("MIKROTIK_USER", "").strip()
+ROUTER_PASS = os.environ.get("MIKROTIK_PASSWORD", "")
+VERIFY_TLS = os.environ.get("MIKROTIK_VERIFY_TLS", "true").lower() in ("1", "true", "yes", "on")
+ROUTER_ROS_VERSION = os.environ.get("MIKROTIK_ROS_VERSION", "6").strip()
 
-def db():
-    con = sqlite3.connect(DB, timeout=20)
-    con.row_factory = sqlite3.Row
-    return con
-
-
-def init():
-    DB.parent.mkdir(parents=True, exist_ok=True)
-    with db() as c:
-        c.execute("CREATE TABLE IF NOT EXISTS commands (id TEXT PRIMARY KEY, action TEXT NOT NULL, username TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, created REAL NOT NULL, updated REAL NOT NULL, result TEXT NOT NULL DEFAULT '')")
-
-
-@app.on_event("startup")
-def startup():
-    init()
+# Cola simple en memoria para compatibilidad con /api/commands y /agent/*
+COMMANDS: dict[str, dict[str, Any]] = {}
+PENDING_QUEUE: list[str] = []
 
 
-def check(key: Optional[str], expected: str, label: str):
-    if not expected:
-        raise HTTPException(503, f"Falta configurar {label} en Render.")
-    if not key or not hmac.compare_digest(key, expected):
-        raise HTTPException(401, "Clave no válida.")
+class CommandCreate(BaseModel):
+    action: str | None = None
+    type: str | None = None
+    payload: dict[str, Any] = {}
 
 
-class NewCommand(BaseModel):
-    action: str
-    username: str = ""
+class AgentResult(BaseModel):
+    command_id: str
+    ok: bool = True
+    result: dict[str, Any] = {}
+    error: str | None = None
+
+
+class PPPoEUserCreate(BaseModel):
+    username: str
+    password: str
+    profile: str = "default"
+    comment: str = ""
+    service: str = "pppoe"
+    disabled: bool = False
+
+
+def authorize(x_api_key: str | None):
+    if not API_KEY:
+        raise HTTPException(503, "Falta configurar API_KEY en las variables de Render.")
+    if not x_api_key or not hmac.compare_digest(x_api_key, API_KEY):
+        raise HTTPException(401, "Clave API incorrecta.")
+
+
+def router_request(method: str, path: str, payload=None):
+    if ROUTER_ROS_VERSION.startswith("6"):
+        raise HTTPException(
+            501,
+            "RouterOS v6.49.17 no soporta /rest nativo. Usa la cola /agent/next y /agent/result desde un agente local.",
+        )
+    if not all((ROUTER_HOST, ROUTER_USER, ROUTER_PASS)):
+        raise HTTPException(503, "Faltan MIKROTIK_HOST, MIKROTIK_USER o MIKROTIK_PASSWORD en Render.")
+    url = f"{ROUTER_HOST}/rest/{path.lstrip('/')}"
+    try:
+        response = requests.request(
+            method,
+            url,
+            auth=HTTPBasicAuth(ROUTER_USER, ROUTER_PASS),
+            json=payload,
+            timeout=15,
+            verify=VERIFY_TLS,
+            headers={"Accept": "application/json"},
+        )
+        if response.status_code >= 400:
+            log.error("RouterOS respondió %s: %s", response.status_code, response.text[:500])
+            raise HTTPException(502, f"MikroTik respondió HTTP {response.status_code}.")
+        if not response.content:
+            return {}
+        return response.json()
+    except requests.RequestException as exc:
+        log.exception("No se pudo contactar con RouterOS")
+        raise HTTPException(502, "No se pudo conectar con MikroTik. Revisa VPN, dirección y API REST.") from exc
 
 
 @app.get("/")
 def health():
-    return {"service": "INTER FLACH INTER", "status": "online", "mode": "mikrotik-polling-cgnat", "router_configured": bool(AGENT_KEY)}
+    return {
+        "service": "INTER FLACH INTER",
+        "status": "online",
+        "routeros_version": ROUTER_ROS_VERSION,
+        "router_configured": bool(ROUTER_HOST and ROUTER_USER and ROUTER_PASS),
+    }
+
+
+@app.get("/api")
+def api_health():
+    return health()
+
+
+@app.get("/api/pppoe/users")
+def list_pppoe_users(x_api_key: str | None = Header(default=None, alias="X-API-Key")):
+    authorize(x_api_key)
+    rows = router_request("GET", "ppp/secret")
+    if not isinstance(rows, list):
+        raise HTTPException(502, "Respuesta inesperada de MikroTik al consultar PPP secrets.")
+    users = [
+        {
+            "id": str(row.get(".id", "")),
+            "username": str(row.get("name", "")),
+            "comment": str(row.get("comment", "")),
+            "profile": str(row.get("profile", "")),
+            "disabled": str(row.get("disabled", "false")).lower() == "true",
+        }
+        for row in rows
+    ]
+    return {"users": users}
+
+
+@app.post("/api/pppoe/users")
+def create_pppoe_user(
+    body: PPPoEUserCreate,
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+):
+    authorize(x_api_key)
+    cmd_id = uuid.uuid4().hex
+    record = {
+        "id": cmd_id,
+        "status": "pending",
+        "command": {"action": "create_pppoe_user", "payload": body.model_dump()},
+        "result": None,
+        "error": None,
+    }
+    COMMANDS[cmd_id] = record
+    PENDING_QUEUE.append(cmd_id)
+    return {"queued": True, "command_id": cmd_id, "status": "pending"}
 
 
 @app.post("/api/commands")
-def create_command(body: NewCommand, x_api_key: Optional[str] = Header(default=None, alias="X-API-Key")):
-    check(x_api_key, API_KEY, "API_KEY")
-    action = body.action.strip().lower()
-    if action not in ("list", "enable", "disable"):
-        raise HTTPException(400, "Acción no permitida.")
-    username = body.username.strip()
-    if action in ("enable", "disable") and (not username or any(ch in username for ch in "|~\r\n")):
-        raise HTTPException(400, "Usuario PPPoE vacío o contiene caracteres no admitidos (| ~ o salto de línea).")
-    cid = uuid.uuid4().hex
-    now = time.time()
-    with db() as c:
-        c.execute("INSERT INTO commands(id,action,username,status,created,updated) VALUES(?,?,?,?,?,?)", (cid, action, username, "pending", now, now))
-    return {"command_id": cid, "status": "pending"}
+def enqueue_command(
+    body: CommandCreate,
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+):
+    authorize(x_api_key)
+    cmd_id = uuid.uuid4().hex
+    record = {
+        "id": cmd_id,
+        "status": "pending",
+        "command": body.model_dump(),
+        "result": None,
+        "error": None,
+    }
+    COMMANDS[cmd_id] = record
+    PENDING_QUEUE.append(cmd_id)
+    return {"id": cmd_id, "command_id": cmd_id, "status": "pending"}
 
 
-@app.get("/api/commands/{cid}")
-def get_command(cid: str, x_api_key: Optional[str] = Header(default=None, alias="X-API-Key")):
-    check(x_api_key, API_KEY, "API_KEY")
-    with db() as c:
-        row = c.execute("SELECT * FROM commands WHERE id=?", (cid,)).fetchone()
-    if not row:
-        raise HTTPException(404, "Orden no encontrada.")
-    import json
-    return {"command_id": cid, "status": row["status"], "result": json.loads(row["result"]) if row["result"] else None, "message": row["result"] if row["status"] == "error" else None}
+@app.get("/api/commands/{command_id}")
+def get_command(command_id: str, x_api_key: str | None = Header(default=None, alias="X-API-Key")):
+    authorize(x_api_key)
+    record = COMMANDS.get(command_id)
+    if not record:
+        raise HTTPException(404, "Comando no encontrado.")
+    return record
 
 
-@app.get("/api/agent/poll", response_class=PlainTextResponse)
-def agent_poll(x_agent_key: Optional[str] = Header(default=None, alias="X-Agent-Key")):
-    check(x_agent_key, AGENT_KEY, "AGENT_KEY")
-    with db() as c:
-        row = c.execute("SELECT * FROM commands WHERE status='pending' ORDER BY created LIMIT 1").fetchone()
-        if not row:
-            return "NONE"
-        c.execute("UPDATE commands SET status='running',updated=? WHERE id=? AND status='pending'", (time.time(), row["id"]))
-    # Protocol simple de texto para que RouterOS 6 no necesite un parser JSON.
-    return f"{row['id']}|{row['action'].upper()}|{row['username']}"
+@app.get("/agent/next")
+def agent_next(x_api_key: str | None = Header(default=None, alias="X-API-Key")):
+    authorize(x_api_key)
+    while PENDING_QUEUE:
+        cmd_id = PENDING_QUEUE.pop(0)
+        record = COMMANDS.get(cmd_id)
+        if record and record["status"] == "pending":
+            record["status"] = "running"
+            return {"command": record}
+    return {"command": None}
 
 
-@app.post("/api/agent/result")
-async def agent_result(request: Request, x_agent_key: Optional[str] = Header(default=None, alias="X-Agent-Key")):
-    check(x_agent_key, AGENT_KEY, "AGENT_KEY")
-    payload = (await request.body()).decode("utf-8", errors="replace")
-    lines = payload.splitlines()
-    if not lines:
-        raise HTTPException(400, "Resultado vacío.")
-    parts = lines[0].split("|", 2)
-    if len(parts) < 2:
-        raise HTTPException(400, "Formato de resultado inválido.")
-    cid, status = parts[0], parts[1]
-    if status == "ERR":
-        result = {"success": False, "message": parts[2] if len(parts) > 2 else "Error en MikroTik."}
-        final_status = "error"
-    elif status == "OK":
-        result = {"success": True, "message": parts[2] if len(parts) > 2 else "Operación confirmada."}
-        if len(lines) > 1:
-            users = []
-            for line in lines[1:]:
-                p = line.split("~", 3)
-                if len(p) == 4:
-                    users.append({"username": p[0], "profile": p[1], "comment": p[2], "disabled": p[3].lower() == "true"})
-            result["users"] = users
-        final_status = "done"
-    else:
-        raise HTTPException(400, "Estado desconocido.")
-    import json
-    with db() as c:
-        cur = c.execute("UPDATE commands SET status=?,result=?,updated=? WHERE id=?", (final_status, json.dumps(result, ensure_ascii=False), time.time(), cid))
-        if cur.rowcount == 0:
-            raise HTTPException(404, "Orden no encontrada.")
-    return {"success": True}
+@app.post("/agent/result")
+def agent_result(body: AgentResult, x_api_key: str | None = Header(default=None, alias="X-API-Key")):
+    authorize(x_api_key)
+    record = COMMANDS.get(body.command_id)
+    if not record:
+        raise HTTPException(404, "Comando no encontrado.")
+    record["status"] = "completed" if body.ok else "failed"
+    record["result"] = body.result
+    record["error"] = body.error
+    return {"ok": True, "command_id": body.command_id, "status": record["status"]}
+
+
+@app.post("/api/pppoe/users/{username}/disable")
+def disable_pppoe_user(username: str, x_api_key: str | None = Header(default=None, alias="X-API-Key")):
+    authorize(x_api_key)
+    rows = router_request("GET", "ppp/secret")
+    match = next((r for r in rows if r.get("name") == username), None)
+    if not match:
+        raise HTTPException(404, "No existe ese usuario PPPoE en MikroTik.")
+    router_id = match.get(".id")
+    router_request("PATCH", f"ppp/secret/{quote(str(router_id), safe='')}", {"disabled": "true"})
+    active = router_request("GET", "ppp/active")
+    for session in active if isinstance(active, list) else []:
+        if session.get("name") == username and session.get(".id"):
+            router_request("DELETE", f"ppp/active/{quote(str(session['.id']), safe='')}")
+    return {"success": True, "message": f"Usuario {username} deshabilitado."}
+
+
+@app.post("/api/pppoe/users/{username}/enable")
+def enable_pppoe_user(username: str, x_api_key: str | None = Header(default=None, alias="X-API-Key")):
+    authorize(x_api_key)
+    rows = router_request("GET", "ppp/secret")
+    match = next((r for r in rows if r.get("name") == username), None)
+    if not match:
+        raise HTTPException(404, "No existe ese usuario PPPoE en MikroTik.")
+    router_id = match.get(".id")
+    router_request("PATCH", f"ppp/secret/{quote(str(router_id), safe='')}", {"disabled": "false"})
+    return {"success": True, "message": f"Usuario {username} habilitado."}
